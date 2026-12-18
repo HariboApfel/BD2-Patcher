@@ -1,0 +1,10 @@
+BD2 Patcher is derived from hotd0g:
+  https://github.com/lostfnm/hotd0g
+  Copyright (C) 2026 Simon Münch (lostfnm)
+
+hotd0g and BD2 Patcher are licensed under the GNU General Public License v3.
+See LICENSE for the full license text.
+
+BD2 Patcher's changes add on-device access to Brown Dust II game data,
+discovery of the current game database, the SQLite policy-table patch,
+backup handling, and the Patcher UI.
