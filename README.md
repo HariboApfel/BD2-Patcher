@@ -1,5 +1,7 @@
 # BD2 Patcher
 
+<img src="docs/icon-1024.png" alt="BD2 Patcher icon" width="128" align="right">
+
 **Patches the iOS App Store version of Brown Dust II on-device to force a specific asset version.**
 
 BD2 Patcher is an on-device, data-only patcher for the App Store release of
@@ -17,7 +19,7 @@ or require a jailbreak.
 
 The current **unsigned IPA** is attached to the GitHub Releases page:
 
-- [`BD2Patcher-1.0-unsigned.ipa`](../../releases/latest)
+- [`BD2Patcher-1.0.1-unsigned.ipa`](../../releases/latest)
 
 It is intentionally **unsigned** and contains no certificate or provisioning
 profile. Sign it yourself with **SideStore**, **Sideloadly**, AltStore, or your
@@ -186,7 +188,7 @@ The script builds the Release configuration with signing disabled, removes any
 signature and provisioning profile, and writes:
 
 ```text
-dist/BD2Patcher-1.0-unsigned.ipa
+dist/BD2Patcher-1.0.1-unsigned.ipa
 ```
 
 Sign that IPA with SideStore, Sideloadly, AltStore, or your own certificate to
@@ -208,6 +210,7 @@ The display name is **BD2 Patcher**. The Xcode target/scheme is still named
 - `hotd0g.xcodeproj` — Xcode project
 - `scripts/build-unsigned.sh` — local unsigned IPA build
 - `docs/` — README screenshot
+- `docs/icon-1024.png` — original BD2 Patcher icon artwork
 - `LICENSE`, `NOTICE` — GPL v3 + upstream attribution
 
 ## Credits and license
