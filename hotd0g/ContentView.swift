@@ -900,7 +900,9 @@ final class Runner: ObservableObject {
     // Parse a ResourceVersionPolicyTable protobuf just enough to find
     // marketType and replace resourceVersion/voiceVersion. Unknown fields
     // are copied byte-for-byte so a later game update can add fields safely.
-    private func parsePolicyBlob(_ blob: Data) -> (marketType: Int, resourceVersion: Int, voiceVersion: Int, patched: Data)? {
+    private func parsePolicyBlob(_ blob: Data, fallbackMarket: Int = 1) -> (
+        marketType: Int, resourceVersion: Int, voiceVersion: Int, patched: Data
+    )? {
         let b = [UInt8](blob)
         var index = 0
         var out = Data()
@@ -937,6 +939,9 @@ final class Runner: ObservableObject {
             default:
                 return nil
             }
+        }
+        if marketType == 0 && fallbackMarket > 0 && fallbackMarket < 128 {
+            out.append(contentsOf: [0x18, UInt8(fallbackMarket)])
         }
         out.append(contentsOf: [0x20, 0x02, 0x28, 0x01]) // field 4 = 2 (V3), field 5 = 1 (R18)
         return (marketType, resourceVersion, voiceVersion, out)
@@ -1121,37 +1126,31 @@ final class Runner: ObservableObject {
             finish(report, outDir, extra: nil)
             return
         }
-        var chosen: (id: Int64, oldMarket: Int, oldResource: Int, oldVoice: Int, patched: Data)?
-        var fallback: (id: Int64, oldMarket: Int, oldResource: Int, oldVoice: Int, patched: Data)?
+        var rowsToPatch: [(id: Int64, oldMarket: Int, oldResource: Int, oldVoice: Int, patched: Data)] = []
         while sqlite3_step(selectStmt) == SQLITE_ROW {
             let rowID = sqlite3_column_int64(selectStmt, 0)
             let n = Int(sqlite3_column_bytes(selectStmt, 1))
             guard n > 0, let ptr = sqlite3_column_blob(selectStmt, 1) else { continue }
             let blob = Data(bytes: ptr, count: n)
-            guard let parsed = parsePolicyBlob(blob) else { continue }
-            let candidate = (id: rowID, oldMarket: parsed.marketType,
-                             oldResource: parsed.resourceVersion,
-                             oldVoice: parsed.voiceVersion, patched: parsed.patched)
-            if parsed.marketType == 1 {
-                chosen = candidate
-                break
-            }
-            if rowID == 1 { fallback = candidate }
+            guard let parsed = parsePolicyBlob(blob, fallbackMarket: Int(rowID)) else { continue }
+            rowsToPatch.append(
+                (
+                    id: rowID, oldMarket: parsed.marketType,
+                    oldResource: parsed.resourceVersion,
+                    oldVoice: parsed.voiceVersion, patched: parsed.patched
+                ))
         }
         sqlite3_finalize(selectStmt)
-        if chosen == nil { chosen = fallback }
-        guard let chosen = chosen else {
-            append("[BD2 Patcher] ResourceVersionPolicyTable has no AppStore row")
-            report["error"] = "AppStore policy row not found"
+
+        guard !rowsToPatch.isEmpty else {
+            append("[BD2 Patcher] ResourceVersionPolicyTable is empty")
+            report["error"] = "Policy table is empty"
             finish(report, outDir, extra: nil)
             return
         }
-        report["policyRowID"] = chosen.id
-        report["oldMarketType"] = chosen.oldMarket
-        report["oldResourceVersion"] = chosen.oldResource
-        report["oldVoiceVersion"] = chosen.oldVoice
-        append("[BD2 Patcher] AppStore row id=\(chosen.id) oldResource=\(chosen.oldResource) oldVoice=\(chosen.oldVoice) oldMarket=\(chosen.oldMarket)")
-        if chosen.oldResource == 2 && chosen.oldVoice == 1 {
+
+        let needPatch = rowsToPatch.filter { !($0.oldResource == 2 && $0.oldVoice == 1 && $0.oldMarket > 0) }
+        if needPatch.isEmpty {
             report["alreadyPatched"] = true
             report["success"] = true
             append("[BD2 Patcher] already V3/R18 — nothing to write")
@@ -1175,43 +1174,58 @@ final class Runner: ObservableObject {
         report["backupPath"] = backupPath
         append("[BD2 Patcher] backup: \(backupPath)")
 
-        var updateStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db,
-            "UPDATE ResourceVersionPolicyTable SET ProtoBuf=? WHERE id=?;", -1, &updateStmt, nil) == SQLITE_OK,
-              let updateStmt = updateStmt else {
-            append("[BD2 Patcher] UPDATE prepare failed")
-            finish(report, outDir, extra: nil)
-            return
-        }
-        let newBlob = chosen.patched
-        newBlob.withUnsafeBytes { buf in
-            sqlite3_bind_blob(updateStmt, 1, buf.baseAddress, Int32(newBlob.count), sqliteTransient)
-        }
-        sqlite3_bind_int64(updateStmt, 2, chosen.id)
-        let stepResult = sqlite3_step(updateStmt)
-        let changes = Int(sqlite3_changes(db))
-        sqlite3_finalize(updateStmt)
-        guard stepResult == SQLITE_DONE else {
-            append("[BD2 Patcher] UPDATE failed: \(String(cString: sqlite3_errmsg(db)))")
-            finish(report, outDir, extra: nil)
-            return
+        var changes = 0
+        for item in needPatch {
+            var updateStmt: OpaquePointer?
+            guard
+                sqlite3_prepare_v2(
+                    db,
+                    "UPDATE ResourceVersionPolicyTable SET ProtoBuf=? WHERE id=?;", -1, &updateStmt, nil) == SQLITE_OK,
+                let updateStmt = updateStmt
+            else {
+                append("[BD2 Patcher] UPDATE prepare failed")
+                finish(report, outDir, extra: nil)
+                return
+            }
+            let newBlob = item.patched
+            newBlob.withUnsafeBytes { buf in
+                sqlite3_bind_blob(updateStmt, 1, buf.baseAddress, Int32(newBlob.count), sqliteTransient)
+            }
+            sqlite3_bind_int64(updateStmt, 2, item.id)
+            let stepResult = sqlite3_step(updateStmt)
+            changes += Int(sqlite3_changes(db))
+            sqlite3_finalize(updateStmt)
+            guard stepResult == SQLITE_DONE else {
+                append("[BD2 Patcher] UPDATE failed on id=\(item.id): \(String(cString: sqlite3_errmsg(db)))")
+                finish(report, outDir, extra: nil)
+                return
+            }
         }
         report["sqliteChanges"] = changes
         append("[BD2 Patcher] SQLite update changes=\(changes)")
 
-        // Read the row back and verify both fields.
+        // Read all rows back and verify every row has V3/R18 and valid marketType.
         var verifyStmt: OpaquePointer?
         var verified = false
-        if sqlite3_prepare_v2(db, "SELECT ProtoBuf FROM ResourceVersionPolicyTable WHERE id=?;",
-                              -1, &verifyStmt, nil) == SQLITE_OK, let verifyStmt = verifyStmt {
-            sqlite3_bind_int64(verifyStmt, 1, chosen.id)
-            if sqlite3_step(verifyStmt) == SQLITE_ROW {
-                let n = Int(sqlite3_column_bytes(verifyStmt, 0))
-                if n > 0, let p = sqlite3_column_blob(verifyStmt, 0),
-                   let parsed = parsePolicyBlob(Data(bytes: p, count: n)) {
-                    verified = parsed.resourceVersion == 2 && parsed.voiceVersion == 1
+        if sqlite3_prepare_v2(
+            db, "SELECT id, ProtoBuf FROM ResourceVersionPolicyTable;",
+            -1, &verifyStmt, nil) == SQLITE_OK, let verifyStmt = verifyStmt
+        {
+            var allValid = true
+            var checkedCount = 0
+            while sqlite3_step(verifyStmt) == SQLITE_ROW {
+                let rID = sqlite3_column_int64(verifyStmt, 0)
+                let n = Int(sqlite3_column_bytes(verifyStmt, 1))
+                if n > 0, let p = sqlite3_column_blob(verifyStmt, 1),
+                    let parsed = parsePolicyBlob(Data(bytes: p, count: n), fallbackMarket: Int(rID))
+                {
+                    checkedCount += 1
+                    if !(parsed.resourceVersion == 2 && parsed.voiceVersion == 1 && parsed.marketType > 0) {
+                        allValid = false
+                    }
                 }
             }
+            verified = checkedCount > 0 && allValid
             sqlite3_finalize(verifyStmt)
         }
         report["verifiedV3R18"] = verified
